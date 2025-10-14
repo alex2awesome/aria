@@ -10,6 +10,112 @@ from torch import nn as nn
 from torch.nn import functional as F
 
 
+def _resize_rows(
+    old_weight: torch.Tensor,
+    new_num_rows: int,
+    *,
+    mean_resizing: bool = True,
+    init_std: float = 0.02,
+) -> torch.Tensor:
+    """Create a resized copy of ``old_weight`` with ``new_num_rows`` rows."""
+
+    old_num_rows = old_weight.size(0)
+    feature_dim = old_weight.size(1)
+
+    new_weight = old_weight.new_empty((new_num_rows, feature_dim))
+    rows_to_copy = min(old_num_rows, new_num_rows)
+
+    if rows_to_copy > 0:
+        new_weight[:rows_to_copy].copy_(old_weight[:rows_to_copy])
+
+    if new_num_rows > rows_to_copy:
+        tail = new_weight[rows_to_copy:]
+        if mean_resizing and rows_to_copy > 0:
+            source = old_weight[:rows_to_copy].float()
+            mean = source.mean(dim=0, keepdim=True)
+            std = source.std(dim=0, unbiased=False, keepdim=True)
+            std = torch.clamp(std, min=1e-6)
+            noise = torch.randn_like(tail, dtype=torch.float32)
+            tail.copy_((mean + noise * std).to(tail.dtype))
+        else:
+            nn.init.normal_(tail, mean=0.0, std=init_std)
+
+    return new_weight
+
+
+def _resize_embedding(
+    embedding: nn.Embedding,
+    new_num_tokens: int,
+    *,
+    mean_resizing: bool = True,
+    init_std: float = 0.02,
+) -> nn.Embedding:
+    """Return a resized copy of an embedding module."""
+
+    new_embedding = nn.Embedding(
+        num_embeddings=new_num_tokens,
+        embedding_dim=embedding.embedding_dim,
+        padding_idx=embedding.padding_idx if (embedding.padding_idx is None or embedding.padding_idx < new_num_tokens) else None,
+        device=embedding.weight.device,
+        dtype=embedding.weight.dtype,
+    )
+
+    new_weight = _resize_rows(
+        embedding.weight.data,
+        new_num_rows=new_num_tokens,
+        mean_resizing=mean_resizing,
+        init_std=init_std,
+    )
+    new_embedding.weight = nn.Parameter(new_weight, requires_grad=embedding.weight.requires_grad)
+    return new_embedding
+
+
+def _resize_linear(
+    layer: nn.Linear,
+    new_out_features: int,
+    *,
+    mean_resizing: bool = True,
+    init_std: float = 0.02,
+) -> nn.Linear:
+    """Return a resized copy of a linear projection along the output dimension."""
+
+    new_linear = nn.Linear(
+        in_features=layer.in_features,
+        out_features=new_out_features,
+        bias=layer.bias is not None,
+        device=layer.weight.device,
+        dtype=layer.weight.dtype,
+    )
+
+    new_weight = _resize_rows(
+        layer.weight.data,
+        new_num_rows=new_out_features,
+        mean_resizing=mean_resizing,
+        init_std=init_std,
+    )
+    new_linear.weight = nn.Parameter(new_weight, requires_grad=layer.weight.requires_grad)
+
+    if layer.bias is not None:
+        old_bias = layer.bias.data
+        bias_to_copy = min(old_bias.shape[0], new_out_features)
+        new_bias = old_bias.new_empty(new_out_features)
+        if bias_to_copy > 0:
+            new_bias[:bias_to_copy].copy_(old_bias[:bias_to_copy])
+        if new_out_features > bias_to_copy:
+            tail = new_bias[bias_to_copy:]
+            if mean_resizing and bias_to_copy > 0:
+                mean = old_bias[:bias_to_copy].float().mean()
+                std = old_bias[:bias_to_copy].float().std(unbiased=False)
+                if std < 1e-6:
+                    std = torch.tensor(1e-6, device=old_bias.device)
+                tail.copy_(torch.randn_like(tail) * std.to(tail.dtype) + mean.to(tail.dtype))
+            else:
+                tail.zero_()
+        new_linear.bias = nn.Parameter(new_bias, requires_grad=layer.bias.requires_grad)
+
+    return new_linear
+
+
 @dataclass
 class ModelConfig:
     d_model: int
@@ -203,6 +309,28 @@ class Transformer(nn.Module):
 
         return self.out_layer_norm(hidden_states)
 
+    def resize_token_embeddings(
+        self,
+        new_num_tokens: int | None,
+        *,
+        mean_resizing: bool = True,
+        init_std: float = 0.02,
+    ) -> nn.Embedding:
+        if new_num_tokens is None or new_num_tokens <= 0:
+            return self.tok_embeddings
+
+        if new_num_tokens == self.tok_embeddings.num_embeddings:
+            return self.tok_embeddings
+
+        self.tok_embeddings = _resize_embedding(
+            self.tok_embeddings,
+            new_num_tokens,
+            mean_resizing=mean_resizing,
+            init_std=init_std,
+        )
+        self.model_config.set_vocab_size(new_num_tokens)
+        return self.tok_embeddings
+
 
 class TransformerLM(nn.Module):
     """Transformer decoder with a language modeling head.
@@ -220,6 +348,39 @@ class TransformerLM(nn.Module):
         self.lm_head = nn.Linear(
             model_config.d_model, model_config.vocab_size, bias=False
         )
+
+    @property
+    def vocab_size(self) -> int:
+        return self.model.tok_embeddings.num_embeddings
+
+    def resize_token_embeddings(
+        self,
+        new_num_tokens: int | None,
+        *,
+        mean_resizing: bool = True,
+        init_std: float = 0.02,
+    ) -> nn.Embedding:
+        """Resize token embeddings and LM head to ``new_num_tokens`` in-place."""
+
+        embeddings = self.model.resize_token_embeddings(
+            new_num_tokens,
+            mean_resizing=mean_resizing,
+            init_std=init_std,
+        )
+
+        if new_num_tokens is None or new_num_tokens <= 0:
+            return embeddings
+
+        new_vocab = embeddings.num_embeddings
+        if new_vocab != self.lm_head.out_features:
+            self.lm_head = _resize_linear(
+                self.lm_head,
+                new_out_features=new_vocab,
+                mean_resizing=mean_resizing,
+                init_std=init_std,
+            )
+
+        return embeddings
 
     def forward(
         self,
@@ -295,6 +456,33 @@ class TransformerLM_CND(nn.Module):
         self.embedding_adapter = nn.Linear(
             model_config.emb_size, model_config.d_model, bias=False
         )
+
+    def resize_token_embeddings(
+        self,
+        new_num_tokens: int | None,
+        *,
+        mean_resizing: bool = True,
+        init_std: float = 0.02,
+    ) -> nn.Embedding:
+        embeddings = self.model.resize_token_embeddings(
+            new_num_tokens,
+            mean_resizing=mean_resizing,
+            init_std=init_std,
+        )
+
+        if new_num_tokens is None or new_num_tokens <= 0:
+            return embeddings
+
+        new_vocab = embeddings.num_embeddings
+        if new_vocab != self.lm_head.out_features:
+            self.lm_head = _resize_linear(
+                self.lm_head,
+                new_out_features=new_vocab,
+                mean_resizing=mean_resizing,
+                init_std=init_std,
+            )
+
+        return embeddings
 
     def forward(
         self,
